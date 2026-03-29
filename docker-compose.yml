@@ -1,0 +1,293 @@
+services:
+
+  # ============================================================================
+  # Base de donnée source: PostgreSQL
+  # ============================================================================
+  psql-src:
+    container_name: psql-src
+    image: postgres:17.2-bookworm
+    ports:
+      - "5434:5432"
+    environment:
+      POSTGRES_USER: "user1"
+      POSTGRES_PASSWORD: "a"
+      POSTGRES_DB: "mydb_1"
+    volumes:
+      - ./sql/init/create-tables.sql:/docker-entrypoint-initdb.d/init_db.sql
+
+  # ==========================================================================
+  # Services Zookeeper , Kafka Broker et Kafka Connect
+  # ==========================================================================
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.8.6
+    container_name: zookeeper
+    hostname: zookeeper
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    volumes:
+      - kafka_zookeeper_data:/var/lib/zookeeper/data
+      - kafka_zookeeper_log:/var/lib/zookeeper/log
+    networks:
+      - cdc-network
+
+
+  kafka-broker:
+    image: confluentinc/cp-kafka:7.8.6
+    container_name: kafka-broker
+    hostname: kafka-broker
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: INTERNAL://kafka-broker:29092,EXTERNAL://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-broker:29092,EXTERNAL://kafka-broker:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: true
+    volumes:
+      - kafka_broker_data:/var/lib/kafka/data
+    networks:
+      - cdc-network
+
+
+  kafka-connect:
+    image: confluentinc/cp-kafka-connect:7.8.6
+    container_name: kafka-connect
+    hostname: kafka-connect
+    depends_on:
+      - kafka-broker
+    ports:
+      - "8083:8083"
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: kafka-broker:29092
+      CONNECT_REST_PORT: 8083
+      CONNECT_REST_ADVERTISED_HOST_NAME: kafka-connect
+      CONNECT_GROUP_ID: "connect-group"
+      CONNECT_CONFIG_STORAGE_TOPIC: "connect-configs"
+      CONNECT_OFFSET_STORAGE_TOPIC: "connect-offsets"
+      CONNECT_STATUS_STORAGE_TOPIC: "connect-status"
+      CONNECT_KEY_CONVERTER: "org.apache.kafka.connect.json.JsonConverter"
+      CONNECT_VALUE_CONVERTER: "org.apache.kafka.connect.json.JsonConverter"
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "true"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "true"
+      CONNECT_INTERNAL_KEY_CONVERTER: "org.apache.kafka.connect.json.JsonConverter"
+      CONNECT_INTERNAL_VALUE_CONVERTER: "org.apache.kafka.connect.json.JsonConverter"
+      CONNECT_PLUGIN_PATH: "/usr/share/java,/etc/kafka-connect/jars,/usr/share/confluent-hub-components"
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1
+    volumes:
+      - "./data_persistent/kafka/kafka_pluging/confluent-hub-components:/usr/share/confluent-hub-components"
+    networks:
+      - cdc-network
+
+
+  kafbat:    
+    image: ghcr.io/kafbat/kafka-ui:latest
+    container_name: kafbat
+    hostname: kafbat
+    depends_on:
+      - kafka-broker
+    ports:
+      - "8080:8080"
+    networks:
+      - cdc-network
+    environment:
+      DYNAMIC_CONFIG_ENABLED: "true"
+      KAFKA_CLUSTERS_0_NAME: cluster-0
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-broker:29092
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: kafka-connect-cluster-0
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://kafka-connect:8083
+    volumes:
+      - ./data_persistent/kafka/kafka_ui_config:/etc/kafkaui
+
+  # ==========================================================================
+  # Services  ICEBERG : Iceberg REST API, MinIO, PostgreSQL
+  # ==========================================================================
+
+  iceberg-rest:
+    image: tabulario/iceberg-rest:1.6.0
+    container_name: iceberg-rest
+    ports:
+      - "8181:8181"
+    environment:
+      # MinIO (données)
+      - CATALOG_WAREHOUSE=s3://kafka-bucket/iceberg_warehouse
+      - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
+      - CATALOG_S3_ENDPOINT=http://minio:9000
+      - CATALOG_S3_ACCESS__KEY__ID=minioadmin
+      - CATALOG_S3_SECRET__ACCESS__KEY=minioadmin
+      - CATALOG_S3_PATH__STYLE__ACCESS=true
+      - CATALOG_S3_REGION=us-east-1
+
+      # Variables d'environnement AWS pour S3
+      - AWS_REGION=us-east-1
+      - AWS_ACCESS_KEY_ID=minioadmin
+      - AWS_SECRET_ACCESS_KEY=minioadmin
+      - AWS_DEFAULT_REGION=us-east-1
+      
+      # PostgreSQL (métadonnées) 
+      - CATALOG_CATALOG__IMPL=org.apache.iceberg.jdbc.JdbcCatalog
+      - CATALOG_URI=jdbc:postgresql://backend-psql:5432/mydb_rest
+      - CATALOG_JDBC_USER=user1
+      - CATALOG_JDBC_PASSWORD=a
+      - CATALOG_JDBC_INITIALIZE=true
+    networks:
+      - cdc-network
+    depends_on:
+      backend-psql:
+        condition: service_healthy
+
+
+  backend-psql:
+    container_name: postgres_rest_iceberg
+    image: postgres:17.2-bookworm
+    environment:
+      POSTGRES_USER: user1
+      POSTGRES_PASSWORD: a
+      POSTGRES_DB: mydb_rest
+    volumes:
+      - iceberg_metastore_data:/var/lib/postgresql/data
+    ports:
+      - "5435:5432"
+    networks:
+      - cdc-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user1 -d mydb_rest"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  minio:
+    container_name: warehouse-minio
+    image: minio/minio:latest
+    ports:
+      - "9000:9000"
+      - "9001:9001" # Console port
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    command: server /data --console-address :9001
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - iceberg_warehouse:/data
+    networks:
+      - cdc-network
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 minioadmin minioadmin;
+      mc mb local/kafka-bucket/iceberg_warehouse;
+      "
+    networks:
+      - cdc-network
+
+# ============================================================================
+# Services Airflow + sa base de donnée(Postgresql)
+# ============================================================================
+
+  postgres-airflow:
+    container_name: postgres-airflow
+    image: postgres:17.2-bookworm
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - pg-airflow:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      retries: 5
+    networks:
+      - cdc-network
+
+  airflow:
+    build: .                                   # Dockerfile 
+    container_name: airflow
+    user: "${AIRFLOW_UID:-50000}:0"
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres-airflow:5432/airflow
+      AIRFLOW__CORE__FERNET_KEY: ''      
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./airflow/plugins:/opt/airflow/plugins
+    ports:
+      - "8081:8080"
+    command: standalone                       # lance TOUT (db init + scheduler + webserver)
+    depends_on:
+      - postgres-airflow
+    networks:
+      - cdc-network
+
+# ============================================================================
+#  Services Spark connect
+# ============================================================================
+  spark-connect:
+    image: jupyter/pyspark-notebook:x86_64-lab-4.0.7
+    container_name: spark-connect
+    hostname: spark-connect
+    user: root
+    entrypoint: []
+    environment:
+      - AWS_REGION=us-east-1    
+    command:
+      - bash
+      - -c
+      - >
+        /usr/local/spark/sbin/start-connect-server.sh
+        --master local[*]
+        --conf spark.driver.host=spark-connect
+        --conf spark.driver.extraJavaOptions="-Divy.cache.dir=/tmp -Divy.home=/tmp"
+        --packages org.apache.spark:spark-connect_2.12:3.5.0
+        && tail -f /dev/null
+    ports:
+      - "15002:15002"   # gRPC Spark Connect
+      - "4040:4040"     # Spark UI
+    volumes:
+      - ./config/spark:/usr/local/spark/conf
+      - ./les_jars:/home/jovyan/.ivy2/jars
+    networks:
+      - cdc-network
+
+# ============================================================================
+# NETWORKS
+# ============================================================================
+
+networks:
+  cdc-network:
+
+# ============================================================================
+# VOLUMES
+# ============================================================================
+volumes:
+  kafka_zookeeper_data:
+  kafka_zookeeper_log:
+  kafka_broker_data:
+  iceberg_metastore_data:
+  iceberg_warehouse:
+  pg-airflow:
+

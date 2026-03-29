@@ -1,0 +1,8 @@
+duckdb==1.3.2
+pyspark==3.5.3
+pandas==2.3.3 
+jupyter
+pyarrow==23.0.1 
+grpcio==1.78.0 
+grpcio-status==1.75.0  
+googleapis-common-protos==1.73.0  

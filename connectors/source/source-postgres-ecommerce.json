@@ -1,0 +1,19 @@
+{
+  "name": "source-postgres-ecommerce",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "192.168.70.2",
+    "database.port": "5434",
+    "database.user": "user1",
+    "database.password": "a",
+    "database.dbname": "mydb_1",
+    "database.server.name": "pg_ecommerce",
+    "topic.prefix": "ecommerce_cdc__",
+    "schema.include.list": "ecommerce",
+    "table.include.list": "ecommerce.orders",
+    "slot.name": "debezium_ecommerce_slot",
+    "plugin.name": "pgoutput",
+    "slot.drop.on.stop": "false",
+    "tombstones.on.delete": "false"
+  }
+}
